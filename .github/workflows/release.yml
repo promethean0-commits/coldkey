@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            rustflags: ""
+            builder: musl-native
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            rustflags: ""
+            builder: zigbuild
+          - target: armv7-unknown-linux-musleabihf
+            os: ubuntu-latest
+            archive: tar.gz
+            rustflags: ""
+            builder: zigbuild
+          - target: aarch64-linux-android
+            os: ubuntu-latest
+            archive: tar.gz
+            rustflags: ""
+            builder: android-ndk
+            ndk_triple: aarch64-linux-android
+            ndk_api: "24"
+          - target: armv7-linux-androideabi
+            os: ubuntu-latest
+            archive: tar.gz
+            rustflags: ""
+            builder: android-ndk
+            ndk_triple: armv7a-linux-androideabi
+            ndk_api: "24"
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            rustflags: "-C target-feature=+crt-static"
+            builder: cargo
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            rustflags: ""
+            builder: cargo
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            rustflags: ""
+            builder: cargo
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl-tools (Linux x86_64 static build)
+        if: matrix.builder == 'musl-native'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Setup Zig (ARM musl cross builds)
+        if: matrix.builder == 'zigbuild'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild
+        if: matrix.builder == 'zigbuild'
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Configure Android NDK linker
+        if: matrix.builder == 'android-ndk'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${NDK_ROOT}" ] || [ ! -d "${NDK_ROOT}" ]; then
+            NDK_ROOT="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n1)"
+          fi
+          echo "Using Android NDK at: ${NDK_ROOT}"
+          TOOLCHAIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LINKER="${TOOLCHAIN}/${{ matrix.ndk_triple }}${{ matrix.ndk_api }}-clang"
+          AR="${TOOLCHAIN}/llvm-ar"
+          if [ ! -x "${LINKER}" ]; then
+            echo "ERROR: Android NDK linker not found at ${LINKER}"
+            exit 1
+          fi
+          TARGET_UPPER="$(echo "${{ matrix.target }}" | tr '[:lower:]-' '[:upper:]_')"
+          TARGET_LOWER="$(echo "${{ matrix.target }}" | tr '-' '_')"
+          echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=${LINKER}" >> "${GITHUB_ENV}"
+          echo "AR_${TARGET_LOWER}=${AR}" >> "${GITHUB_ENV}"
+          echo "CC_${TARGET_LOWER}=${LINKER}" >> "${GITHUB_ENV}"
+
+      - name: Build release binary (cargo)
+        if: matrix.builder != 'zigbuild'
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build release binary (cargo-zigbuild)
+        if: matrix.builder == 'zigbuild'
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+
+      - name: Package Unix/Android archive (.tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${TAG}" != v* ]]; then
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          NAME="coldkey-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${NAME}"
+          cp "target/${{ matrix.target }}/release/coldkey" "dist/${NAME}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
+          tar -C dist -czf "${NAME}.tar.gz" "${NAME}"
+
+      - name: Package Windows archive (.zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notlike "v*") {
+            $tag = "dev-" + $env:GITHUB_SHA.Substring(0, 7)
+          }
+          $name = "coldkey-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/coldkey.exe" "dist/$name/"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "$name.zip"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coldkey-${{ matrix.target }}
+          path: |
+            *.tar.gz
+            *.zip
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attach artifacts and SHA256SUMS to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS
+          generate_release_notes: true
