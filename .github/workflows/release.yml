@@ -132,7 +132,7 @@ jobs:
           NAME="coldkey-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${NAME}"
           cp "target/${{ matrix.target }}/release/coldkey" "dist/${NAME}/"
-          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
           tar -C dist -czf "${NAME}.tar.gz" "${NAME}"
 
       - name: Package Windows archive (.zip)
@@ -147,7 +147,7 @@ jobs:
           $name = "coldkey-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/coldkey.exe" "dist/$name/"
-          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "dist/$name/"
+          Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "$name.zip"
 
       - name: Upload archive artifact

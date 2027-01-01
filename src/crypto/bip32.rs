@@ -15,6 +15,10 @@ type HmacSha512 = Hmac<Sha512>;
 const BITCOIN_SEED_KEY: &[u8] = b"Bitcoin seed";
 const XPRV_VERSION: [u8; 4] = [0x04, 0x88, 0xad, 0xe4];
 const XPUB_VERSION: [u8; 4] = [0x04, 0x88, 0xb2, 0x1e];
+pub const YPRV_VERSION: [u8; 4] = [0x04, 0x9d, 0x78, 0x78];
+pub const YPUB_VERSION: [u8; 4] = [0x04, 0x9d, 0x7c, 0xb2];
+pub const ZPRV_VERSION: [u8; 4] = [0x04, 0xb2, 0x43, 0x0c];
+pub const ZPUB_VERSION: [u8; 4] = [0x04, 0xb2, 0x47, 0x46];
 
 /// Extended private key for secp256k1 BIP32 hierarchical deterministic derivation.
 pub struct ExtendedPrivateKey {
@@ -38,8 +42,14 @@ impl std::fmt::Debug for ExtendedPrivateKey {
 }
 
 impl ExtendedPrivateKey {
-    /// Derives the BIP32 master extended private key from a 64-byte (or 16..=64-byte) seed.
+    /// Derives the BIP32 master extended private key from a 16..=64-byte (128..=512-bit) seed.
     pub fn from_seed(seed: &[u8]) -> Result<Self> {
+        if !(16..=64).contains(&seed.len()) {
+            return Err(WalletError::Derivation(format!(
+                "BIP32 seed length must be between 16 and 64 bytes (got {})",
+                seed.len()
+            )));
+        }
         let mut mac = HmacSha512::new_from_slice(BITCOIN_SEED_KEY)
             .map_err(|e| WalletError::Derivation(format!("HMAC init failed: {e}")))?;
         mac.update(seed);
@@ -186,19 +196,34 @@ impl ExtendedPrivateKey {
         Ok(fp)
     }
 
+    /// Returns the 4-byte BIP32 key fingerprint as lowercase 8-char hex.
+    pub fn fingerprint_hex(&self) -> Result<String> {
+        Ok(hex::encode(self.fingerprint()?))
+    }
+
     /// Serializes as Base58Check mainnet extended public key (`xpub...`).
     pub fn to_xpub(&self) -> Result<String> {
+        self.to_xpub_with_version(XPUB_VERSION)
+    }
+
+    /// Serializes as Base58Check extended public key with explicit 4-byte version prefix (e.g. SLIP-0132 `ypub`/`zpub`).
+    pub fn to_xpub_with_version(&self, version: [u8; 4]) -> Result<String> {
         let mut payload = Vec::with_capacity(74);
         payload.push(self.depth);
         payload.extend_from_slice(&self.parent_fingerprint);
         payload.extend_from_slice(&self.child_number.to_be_bytes());
         payload.extend_from_slice(self.chain_code.as_slice());
         payload.extend_from_slice(&self.public_key_compressed()?);
-        Ok(base58check_encode(&XPUB_VERSION, &payload))
+        Ok(base58check_encode(&version, &payload))
     }
 
     /// Serializes as Base58Check mainnet extended private key (`xprv...`).
     pub fn to_xprv(&self) -> SecretString {
+        self.to_xprv_with_version(XPRV_VERSION)
+    }
+
+    /// Serializes as Base58Check extended private key with explicit 4-byte version prefix (e.g. SLIP-0132 `yprv`/`zprv`).
+    pub fn to_xprv_with_version(&self, version: [u8; 4]) -> SecretString {
         let mut payload = Zeroizing::new(Vec::with_capacity(74));
         payload.push(self.depth);
         payload.extend_from_slice(&self.parent_fingerprint);
@@ -206,7 +231,7 @@ impl ExtendedPrivateKey {
         payload.extend_from_slice(self.chain_code.as_slice());
         payload.push(0x00);
         payload.extend_from_slice(self.private_key.as_slice());
-        SecretString::new(base58check_encode(&XPRV_VERSION, payload.as_slice()))
+        SecretString::new(base58check_encode(&version, payload.as_slice()))
     }
 }
 
@@ -319,5 +344,13 @@ mod tests {
             d4.to_xprv().expose(),
             "xprv9xJocDuwtYCMNAo3Zw76WENQeAS6WGXQ55RCy7tDJ8oALr4FWkuVoHJeHVAcAqiZLE7Je3vZJHxspZdFHfnBEjHqU5hG1Jaj32dVoS6XLT1"
         );
+    }
+
+    #[test]
+    fn bip32_seed_length_bounds() {
+        assert!(ExtendedPrivateKey::from_seed(&[0u8; 15]).is_err());
+        assert!(ExtendedPrivateKey::from_seed(&[0u8; 65]).is_err());
+        assert!(ExtendedPrivateKey::from_seed(&[0x42u8; 16]).is_ok());
+        assert!(ExtendedPrivateKey::from_seed(&[0x42u8; 64]).is_ok());
     }
 }

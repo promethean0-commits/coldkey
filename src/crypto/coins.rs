@@ -8,7 +8,9 @@ use crate::crypto::address::{
     btc_p2pkh, btc_p2sh_p2wpkh, btc_p2tr, btc_p2wpkh, encode_wif_compressed,
     eth_eip55_from_uncompressed, ltc_p2pkh, ltc_p2wpkh, sol_address,
 };
-use crate::crypto::bip32::ExtendedPrivateKey;
+use crate::crypto::bip32::{
+    ExtendedPrivateKey, YPRV_VERSION, YPUB_VERSION, ZPRV_VERSION, ZPUB_VERSION,
+};
 use crate::crypto::path::{ChildNumber, DerivationPath, validate_batch_range};
 use crate::crypto::secret::SecretString;
 use crate::crypto::slip10::Ed25519ExtendedKey;
@@ -203,14 +205,62 @@ pub struct DerivedEntry {
     pub curve: Curve,
 }
 
-/// Results of deriving a batch of addresses along with optional account extended keys.
+/// Results of deriving a batch of addresses along with optional account extended keys
+/// and watch-only wallet metadata.
 #[derive(Debug, Clone)]
 pub struct DerivationBatch {
     pub profile: CoinProfile,
+    pub master_fingerprint: Option<String>,
     pub account_path: Option<String>,
     pub account_xpub: Option<String>,
     pub account_xprv: Option<SecretString>,
+    pub slip132_xpub: Option<String>,
+    pub slip132_xprv: Option<SecretString>,
+    pub output_descriptor: Option<String>,
     pub entries: Vec<DerivedEntry>,
+}
+
+/// Formats a public Bitcoin output descriptor for a standard account xpub (receive branch `/0/*` or `/1/*`).
+fn bitcoin_output_descriptor(
+    profile: CoinProfile,
+    master_fp: &str,
+    account: u32,
+    change: u32,
+    xpub: &str,
+) -> Option<String> {
+    match profile {
+        CoinProfile::BitcoinSegwit => Some(format!(
+            "wpkh([{master_fp}/84h/0h/{account}h]{xpub}/{change}/*)"
+        )),
+        CoinProfile::BitcoinTaproot => Some(format!(
+            "tr([{master_fp}/86h/0h/{account}h]{xpub}/{change}/*)"
+        )),
+        CoinProfile::BitcoinNestedSegwit => Some(format!(
+            "sh(wpkh([{master_fp}/49h/0h/{account}h]{xpub}/{change}/*))"
+        )),
+        CoinProfile::BitcoinLegacy => Some(format!(
+            "pkh([{master_fp}/44h/0h/{account}h]{xpub}/{change}/*)"
+        )),
+        _ => None,
+    }
+}
+
+/// Returns the SLIP-0132 `(xpub_version, xprv_version)` pair for profiles with dedicated prefixes.
+fn slip132_versions(profile: CoinProfile) -> Option<([u8; 4], [u8; 4])> {
+    match profile {
+        CoinProfile::BitcoinSegwit => Some((ZPUB_VERSION, ZPRV_VERSION)),
+        CoinProfile::BitcoinNestedSegwit => Some((YPUB_VERSION, YPRV_VERSION)),
+        _ => None,
+    }
+}
+
+/// Returns the SLIP-0132 human-readable prefixes (e.g. `("zpub", "zprv")`) when applicable.
+pub fn slip132_prefixes(profile: CoinProfile) -> Option<(&'static str, &'static str)> {
+    match profile {
+        CoinProfile::BitcoinSegwit => Some(("zpub", "zprv")),
+        CoinProfile::BitcoinNestedSegwit => Some(("ypub", "yprv")),
+        _ => None,
+    }
 }
 
 fn entry_from_secp(
@@ -305,6 +355,7 @@ pub fn derive_profile_batch(
     match profile.curve() {
         Curve::Secp256k1 => {
             let master = ExtendedPrivateKey::from_seed(seed)?;
+            let master_fp = master.fingerprint_hex()?;
             let acct_path = profile.account_path(account)?;
             let acct_key = master.derive_path(&acct_path)?;
             let change_key = acct_key.derive_child(ChildNumber::normal(change)?)?;
@@ -316,11 +367,26 @@ pub fn derive_profile_batch(
                 entries.push(entry_from_secp(i, &full_path, profile, &child)?);
             }
 
+            let account_xpub = acct_key.to_xpub()?;
+            let descriptor =
+                bitcoin_output_descriptor(profile, &master_fp, account, change, &account_xpub);
+            let (slip132_xpub, slip132_xprv) = match slip132_versions(profile) {
+                Some((pub_ver, prv_ver)) => (
+                    Some(acct_key.to_xpub_with_version(pub_ver)?),
+                    Some(acct_key.to_xprv_with_version(prv_ver)),
+                ),
+                None => (None, None),
+            };
+
             Ok(DerivationBatch {
                 profile,
+                master_fingerprint: Some(master_fp),
                 account_path: Some(acct_path.to_string()),
-                account_xpub: Some(acct_key.to_xpub()?),
+                account_xpub: Some(account_xpub),
                 account_xprv: Some(acct_key.to_xprv()),
+                slip132_xpub,
+                slip132_xprv,
+                output_descriptor: descriptor,
                 entries,
             })
         }
@@ -335,9 +401,13 @@ pub fn derive_profile_batch(
 
             Ok(DerivationBatch {
                 profile,
+                master_fingerprint: None,
                 account_path: None,
                 account_xpub: None,
                 account_xprv: None,
+                slip132_xpub: None,
+                slip132_xprv: None,
+                output_descriptor: None,
                 entries,
             })
         }
@@ -353,14 +423,26 @@ pub fn derive_custom_path(
     match profile.curve() {
         Curve::Secp256k1 => {
             let master = ExtendedPrivateKey::from_seed(seed)?;
+            let master_fp = master.fingerprint_hex()?;
             let derived = master.derive_path(path)?;
             let index = path.segments().last().map(|s| s.index()).unwrap_or(0);
             let entry = entry_from_secp(index, path, profile, &derived)?;
+            let (slip132_xpub, slip132_xprv) = match slip132_versions(profile) {
+                Some((pub_ver, prv_ver)) => (
+                    Some(derived.to_xpub_with_version(pub_ver)?),
+                    Some(derived.to_xprv_with_version(prv_ver)),
+                ),
+                None => (None, None),
+            };
             Ok(DerivationBatch {
                 profile,
+                master_fingerprint: Some(master_fp),
                 account_path: Some(path.to_string()),
                 account_xpub: Some(derived.to_xpub()?),
                 account_xprv: Some(derived.to_xprv()),
+                slip132_xpub,
+                slip132_xprv,
+                output_descriptor: None,
                 entries: vec![entry],
             })
         }
@@ -372,9 +454,13 @@ pub fn derive_custom_path(
             let entry = entry_from_ed25519(index, path, &derived);
             Ok(DerivationBatch {
                 profile,
+                master_fingerprint: None,
                 account_path: Some(path.to_string()),
                 account_xpub: None,
                 account_xprv: None,
+                slip132_xpub: None,
+                slip132_xprv: None,
+                output_descriptor: None,
                 entries: vec![entry],
             })
         }

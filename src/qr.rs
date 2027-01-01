@@ -1,15 +1,16 @@
+use qrcode::render::unicode::Dense1x2;
 use qrcode::{EcLevel, QrCode};
 
 use crate::crypto::secret::SecretString;
 use crate::error::{Result, WalletError};
 
-/// Default quiet-zone margin (in QR modules) rendered around every QR code.
-pub const DEFAULT_QUIET_ZONE: u16 = 2;
+/// Default quiet-zone margin (in QR modules per side) matching `tui_qrcode::QuietZone::Enabled` (`+8` total modules).
+pub const DEFAULT_QUIET_ZONE: u16 = 4;
 
 /// Security classification of a QR payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sensitivity {
-    /// Safe to share publicly (receiving addresses, account xpub).
+    /// Safe to share publicly (receiving addresses, account xpub/zpub/ypub, descriptors).
     Public,
     /// Sensitive secret material (mnemonic, private key, WIF, xprv, Solana keypair).
     Secret,
@@ -64,6 +65,22 @@ pub fn build_qr_code(data: &str) -> Result<QrCode> {
         .map_err(|e| WalletError::Qr(format!("failed to encode QR code: {e}")))
 }
 
+/// Renders a QR code to a Unicode half-block string suitable for CLI / Android shell terminals.
+pub fn render_unicode_qr(qr: &QrCode, quiet_zone: bool, inverted: bool) -> String {
+    let mut renderer = qr.render::<Dense1x2>();
+    renderer.quiet_zone(quiet_zone).module_dimensions(1, 1);
+    if inverted {
+        renderer
+            .dark_color(Dense1x2::Light)
+            .light_color(Dense1x2::Dark);
+    } else {
+        renderer
+            .dark_color(Dense1x2::Dark)
+            .light_color(Dense1x2::Light);
+    }
+    renderer.build()
+}
+
 /// Computes minimum `(columns, rows)` needed to render a QR code in half-block terminal cells
 /// including quiet-zone padding on all four sides.
 ///
@@ -99,10 +116,21 @@ mod tests {
 
         let qr = build_qr_code(pub_p.data.expose()).unwrap();
         let (min_w, min_h) = min_terminal_size(&qr, DEFAULT_QUIET_ZONE);
-        assert!(min_w >= qr.width() as u16 + 4);
+        // Must reserve 4 modules per side (8 total) to match tui-qrcode::QuietZone::Enabled.
+        assert_eq!(min_w, qr.width() as u16 + 8);
         assert!(fits_in_pane(&qr, DEFAULT_QUIET_ZONE, min_w, min_h));
         assert!(!fits_in_pane(&qr, DEFAULT_QUIET_ZONE, min_w - 1, min_h));
         assert!(!fits_in_pane(&qr, DEFAULT_QUIET_ZONE, min_w, min_h - 1));
+    }
+
+    #[test]
+    fn render_unicode_qr_respects_quiet_zone() {
+        let qr = build_qr_code("bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu").unwrap();
+        let with_qz = render_unicode_qr(&qr, true, true);
+        let without_qz = render_unicode_qr(&qr, false, true);
+        let with_w = with_qz.lines().next().unwrap().chars().count();
+        let without_w = without_qz.lines().next().unwrap().chars().count();
+        assert_eq!(with_w, without_w + 8);
     }
 
     #[test]

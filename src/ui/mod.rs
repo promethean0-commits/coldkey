@@ -239,10 +239,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.show_wif_column = !app.show_wif_column;
             }
             KeyCode::Char('z') => {
-                app.qr_quiet_zone_modules = match app.qr_quiet_zone_modules {
-                    2 => 4,
-                    _ => 2,
-                };
+                app.qr_quiet_zone_enabled = !app.qr_quiet_zone_enabled;
             }
             KeyCode::Char('c') | KeyCode::Enter => app.clear_session(),
             _ => {}

@@ -8,13 +8,14 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::crypto::coins::{
-    CoinProfile, DerivationBatch, derive_custom_path, derive_profile_batch,
+    CoinProfile, DerivationBatch, derive_custom_path, derive_profile_batch, slip132_prefixes,
 };
 use crate::crypto::entropy::{UserEntropy, WordCount};
 use crate::crypto::mnemonic::ParsedMnemonic;
 use crate::crypto::path::DerivationPath;
 use crate::crypto::secret::SecretString;
 use crate::error::{Result, WalletError};
+use crate::qr::{QrPayload, build_qr_code, render_unicode_qr};
 
 const REDACTED: &str = "[REDACTED]";
 
@@ -48,6 +49,9 @@ pub enum Commands {
 
     /// Derive multi-coin addresses and keys from a mnemonic
     Derive(DeriveArgs),
+
+    /// Render a Unicode QR code in the terminal (ideal for headless/Android shells)
+    Qr(QrArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -166,6 +170,41 @@ pub struct DeriveArgs {
     pub no_secrets: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct QrArgs {
+    /// Read QR payload from stdin
+    #[arg(long, group = "qr_source")]
+    pub data_stdin: bool,
+
+    /// Read QR payload from a local file
+    #[arg(long, group = "qr_source")]
+    pub data_file: Option<PathBuf>,
+
+    /// Pass QR payload directly on command line (NOT recommended for secrets)
+    #[arg(long, group = "qr_source")]
+    pub data: Option<String>,
+
+    /// Optional heading label printed above the QR code
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Mark payload as sensitive secret material (requires --reveal-secrets to render)
+    #[arg(long)]
+    pub secret: bool,
+
+    /// Explicitly allow rendering a --secret QR code
+    #[arg(long)]
+    pub reveal_secrets: bool,
+
+    /// Use dark-on-light colors instead of inverted dark-terminal contrast
+    #[arg(long)]
+    pub normal_colors: bool,
+
+    /// Disable the 4-module quiet-zone border
+    #[arg(long)]
+    pub no_quiet_zone: bool,
+}
+
 #[derive(Debug, Serialize)]
 struct GenerateJson {
     mode: &'static str,
@@ -204,11 +243,19 @@ struct DeriveJson {
     label: String,
     secrets_revealed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    master_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     account_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account_xpub: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account_xprv: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slip132_xpub: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slip132_xprv: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_descriptor: Option<String>,
     entries: Vec<DerivedEntryJson>,
 }
 
@@ -409,6 +456,7 @@ fn format_batch(batch: &DerivationBatch, format: OutputFormat, reveal: bool) -> 
                 coin: batch.profile.id().to_owned(),
                 label: batch.profile.label().to_owned(),
                 secrets_revealed: reveal,
+                master_fingerprint: batch.master_fingerprint.clone(),
                 account_path: batch.account_path.clone(),
                 account_xpub: batch.account_xpub.clone(),
                 account_xprv: batch.account_xprv.as_ref().map(|x| {
@@ -418,6 +466,15 @@ fn format_batch(batch: &DerivationBatch, format: OutputFormat, reveal: bool) -> 
                         REDACTED.to_owned()
                     }
                 }),
+                slip132_xpub: batch.slip132_xpub.clone(),
+                slip132_xprv: batch.slip132_xprv.as_ref().map(|x| {
+                    if reveal {
+                        x.expose().to_owned()
+                    } else {
+                        REDACTED.to_owned()
+                    }
+                }),
+                output_descriptor: batch.output_descriptor.clone(),
                 entries: batch
                     .entries
                     .iter()
@@ -447,15 +504,30 @@ fn format_batch(batch: &DerivationBatch, format: OutputFormat, reveal: bool) -> 
         OutputFormat::Table => {
             let mut out = String::new();
             out.push_str(&format!("[OFFLINE / NO-NET] {}\n", batch.profile.label()));
+            if let Some(ref fp) = batch.master_fingerprint {
+                out.push_str(&format!("Master fingerprint: {fp}\n"));
+            }
             if let Some(ref ap) = batch.account_path {
-                out.push_str(&format!("Account path: {ap}\n"));
+                out.push_str(&format!("Account path:       {ap}\n"));
             }
             if let Some(ref xpub) = batch.account_xpub {
-                out.push_str(&format!("Account xpub: {xpub}\n"));
+                out.push_str(&format!("Account xpub:       {xpub}\n"));
             }
             if let Some(ref xprv) = batch.account_xprv {
                 let val = if reveal { xprv.expose() } else { REDACTED };
-                out.push_str(&format!("Account xprv: {val}\n"));
+                out.push_str(&format!("Account xprv:       {val}\n"));
+            }
+            if let Some((pub_prefix, prv_prefix)) = slip132_prefixes(batch.profile) {
+                if let Some(ref spub) = batch.slip132_xpub {
+                    out.push_str(&format!("Account {pub_prefix}:       {spub}\n"));
+                }
+                if let Some(ref sprv) = batch.slip132_xprv {
+                    let val = if reveal { sprv.expose() } else { REDACTED };
+                    out.push_str(&format!("Account {prv_prefix}:       {val}\n"));
+                }
+            }
+            if let Some(ref desc) = batch.output_descriptor {
+                out.push_str(&format!("Output descriptor:  {desc}\n"));
             }
             out.push('\n');
             out.push_str(&format!(
@@ -491,4 +563,52 @@ fn format_batch(batch: &DerivationBatch, format: OutputFormat, reveal: bool) -> 
             Ok(out)
         }
     }
+}
+
+pub fn run_qr(args: QrArgs) -> Result<String> {
+    let data = if args.data_stdin {
+        read_stdin_trimmed()?
+    } else if let Some(ref path) = args.data_file {
+        let content = Zeroizing::new(fs::read_to_string(path)?);
+        SecretString::new(content.trim_end_matches(&['\r', '\n'][..]).to_owned())
+    } else if let Some(ref raw) = args.data {
+        if args.secret {
+            eprintln!(
+                "WARNING: Passing --data with --secret via command-line arguments may leak secrets to shell history or process listings. Prefer --data-stdin."
+            );
+        }
+        SecretString::new(raw.clone())
+    } else {
+        read_stdin_trimmed()?
+    };
+
+    let label = args.label.unwrap_or_else(|| {
+        if args.secret {
+            "Secret QR Payload".to_owned()
+        } else {
+            "Public QR Payload".to_owned()
+        }
+    });
+
+    let payload = if args.secret {
+        QrPayload::secret(label, data)
+    } else {
+        QrPayload::public(label, data.expose())
+    };
+
+    if payload.is_secret() && !args.reveal_secrets {
+        return Err(WalletError::Qr(
+            "refusing to render --secret QR code without --reveal-secrets".to_owned(),
+        ));
+    }
+
+    let qr = build_qr_code(payload.data.expose())?;
+    let rendered = render_unicode_qr(&qr, !args.no_quiet_zone, !args.normal_colors);
+
+    let mut out = String::new();
+    out.push_str(&format!("[OFFLINE / NO-NET] {}\n", payload.label));
+    out.push_str(&format!("{}\n\n", payload.security_banner()));
+    out.push_str(&rendered);
+    out.push('\n');
+    Ok(out)
 }

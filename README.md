@@ -85,7 +85,15 @@ printf '%s' "<mnemonic>" | coldkey derive --mnemonic-stdin --coin btc-segwit --s
 
 # Derive a custom Ethereum path as JSON (with explicit secret reveal)
 printf '%s' "<mnemonic>" | coldkey derive --mnemonic-stdin --coin eth --path "m/44'/60'/0'/0/0" --format json --reveal-secrets
+
+# Render a public QR code directly in a headless / Android shell
+printf '%s' "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu" | coldkey qr --data-stdin --label "BTC Receive"
+
+# Secret QR codes are blocked unless --reveal-secrets is passed
+printf '%s' "<secret>" | coldkey qr --data-stdin --secret --reveal-secrets
 ```
+
+Bitcoin `derive` output also includes the 4-byte `master_fingerprint`, SLIP-0132 extended keys (`zpub`/`zprv` for BIP84, `ypub`/`yprv` for BIP49 — private keys redacted by default), and a public watch-only `output_descriptor` (`wpkh(...)`, `tr(...)`, `sh(wpkh(...))`, `pkh(...)`).
 
 ---
 

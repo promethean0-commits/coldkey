@@ -359,7 +359,7 @@ fn render_derive(frame: &mut Frame, area: Rect, app: &App) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(6), // Coin & path controls
+            Constraint::Length(9), // Coin, path, fingerprint, xpub/zpub/descriptor
             Constraint::Min(8),    // Derived table
         ])
         .split(area);
@@ -397,8 +397,18 @@ fn render_derive(frame: &mut Frame, area: Rect, app: &App) {
     ];
 
     if let Some(ref batch) = app.derived {
-        if let Some(ref xpub) = batch.account_xpub {
+        if let Some(ref fp) = batch.master_fingerprint {
+            header_lines.push(Line::from(format!(" fp:   {fp}")));
+        }
+        if let Some(ref spub) = batch.slip132_xpub
+            && let Some((prefix, _)) = crate::crypto::coins::slip132_prefixes(batch.profile)
+        {
+            header_lines.push(Line::from(format!(" {prefix}: {spub}")));
+        } else if let Some(ref xpub) = batch.account_xpub {
             header_lines.push(Line::from(format!(" xpub: {xpub}")));
+        }
+        if let Some(ref desc) = batch.output_descriptor {
+            header_lines.push(Line::from(format!(" desc: {desc}")));
         }
         if let Some(ref xprv) = batch.account_xprv {
             let shown = if app.reveal_secrets {
@@ -527,8 +537,12 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
             if app.show_wif_column { "ON" } else { "OFF" }
         )),
         Line::from(format!(
-            "  [z] QR quiet-zone padding:             {} modules",
-            app.qr_quiet_zone_modules
+            "  [z] QR quiet-zone padding:             {}",
+            if app.qr_quiet_zone_enabled {
+                "ON (4 modules/side)"
+            } else {
+                "OFF (0 modules — harder to scan)"
+            }
         )),
         Line::from(""),
         Line::from(Span::styled(

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, Clippy, Test, and No-Net Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Audit dependency tree for zero networking crates
+        run: |
+          set -euo pipefail
+          if cargo tree -e normal --prefix none | grep -iE '^(reqwest|hyper|ureq|tokio|async-std|smol|isahc|surf|curl|rustls|native-tls|openssl|socket2|h2|tower|tonic|tungstenite|websockets|dns|trust-dns|hickory|http)\b'; then
+            echo "ERROR: networking crate detected in dependency graph!"
+            exit 1
+          fi
+          echo "PASS: zero networking crates found in dependency graph"

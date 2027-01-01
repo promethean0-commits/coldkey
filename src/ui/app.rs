@@ -3,13 +3,13 @@ use std::str::FromStr;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::coins::{
-    CoinProfile, DerivationBatch, derive_custom_path, derive_profile_batch,
+    CoinProfile, DerivationBatch, derive_custom_path, derive_profile_batch, slip132_prefixes,
 };
 use crate::crypto::entropy::{UserEntropy, WordCount};
 use crate::crypto::mnemonic::ParsedMnemonic;
 use crate::crypto::path::{DerivationPath, MAX_BATCH_SIZE};
 use crate::crypto::secret::SecretString;
-use crate::qr::{DEFAULT_QUIET_ZONE, QrPayload};
+use crate::qr::QrPayload;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -82,15 +82,19 @@ impl EntropyMode {
 pub enum QrTarget {
     Address,
     AccountXpub,
+    Slip132Xpub,
+    OutputDescriptor,
     PrivateKey,
     WifOrKeypair,
     Mnemonic,
 }
 
 impl QrTarget {
-    pub const ALL: [QrTarget; 5] = [
+    pub const ALL: [QrTarget; 7] = [
         Self::Address,
         Self::AccountXpub,
+        Self::Slip132Xpub,
+        Self::OutputDescriptor,
         Self::PrivateKey,
         Self::WifOrKeypair,
         Self::Mnemonic,
@@ -100,6 +104,8 @@ impl QrTarget {
         match self {
             Self::Address => "Selected Address (PUBLIC)",
             Self::AccountXpub => "Account xpub (PUBLIC)",
+            Self::Slip132Xpub => "Account zpub / ypub (PUBLIC)",
+            Self::OutputDescriptor => "Output Descriptor (PUBLIC)",
             Self::PrivateKey => "Selected Private Key (SECRET)",
             Self::WifOrKeypair => "WIF / Keypair (SECRET)",
             Self::Mnemonic => "Mnemonic Phrase (SECRET)",
@@ -140,7 +146,7 @@ pub struct App {
     // Settings
     pub auto_mask_on_tab_switch: bool,
     pub show_wif_column: bool,
-    pub qr_quiet_zone_modules: u16,
+    pub qr_quiet_zone_enabled: bool,
 
     // Generate / wallet state
     pub word_count: WordCount,
@@ -184,7 +190,7 @@ impl App {
             reveal_secrets: false,
             auto_mask_on_tab_switch: true,
             show_wif_column: false,
-            qr_quiet_zone_modules: DEFAULT_QUIET_ZONE,
+            qr_quiet_zone_enabled: true,
             word_count: WordCount::W24,
             entropy_mode: EntropyMode::OsOnly,
             user_entropy_input: Zeroizing::new(String::new()),
@@ -409,6 +415,23 @@ impl App {
                 Some(QrPayload::public(
                     format!("{} Account xpub", self.coin_profile.ticker()),
                     xpub.clone(),
+                ))
+            }
+            QrTarget::Slip132Xpub => {
+                let spub = self.derived.as_ref()?.slip132_xpub.as_ref()?;
+                let prefix = slip132_prefixes(self.coin_profile)
+                    .map(|(p, _)| p)
+                    .unwrap_or("xpub");
+                Some(QrPayload::public(
+                    format!("{} Account {prefix}", self.coin_profile.ticker()),
+                    spub.clone(),
+                ))
+            }
+            QrTarget::OutputDescriptor => {
+                let desc = self.derived.as_ref()?.output_descriptor.as_ref()?;
+                Some(QrPayload::public(
+                    format!("{} Output Descriptor", self.coin_profile.ticker()),
+                    desc.clone(),
                 ))
             }
             QrTarget::PrivateKey => {

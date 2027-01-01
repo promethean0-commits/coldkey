@@ -45,12 +45,15 @@ fn tui_renders_all_tabs_with_offline_badge_and_masking() {
     assert!(!gen_masked.contains("abandon"));
     assert!(gen_masked.contains("••••••"));
 
-    // Derive tab displays public BTC address while hiding private key.
+    // Derive tab displays public BTC address, master fingerprint, zpub, and descriptor while hiding private key.
     app.coin_profile = CoinProfile::BitcoinSegwit;
     app.rederive();
     app.switch_tab(Tab::Derive);
     terminal.draw(|f| render_app(f, &app)).unwrap();
     let derive_screen = buffer_text(&terminal);
+    assert!(derive_screen.contains("73c5da0a"));
+    assert!(derive_screen.contains("zpub6rFR7y4Q2Aij"));
+    assert!(derive_screen.contains("wpkh([73c5da0a/84h/0h/0h]"));
     assert!(derive_screen.contains("bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"));
     assert!(derive_screen.contains("••••••••••••••••"));
 }
@@ -70,6 +73,12 @@ fn qr_tab_blocks_secret_until_revealed_and_guards_small_terminal() {
     assert!(pub_screen.contains("PUBLIC DATA"));
     assert!(pub_screen.contains('▀') || pub_screen.contains('▄') || pub_screen.contains('█'));
 
+    // New watch-only public QR targets (zpub and descriptor) render cleanly.
+    for target in [QrTarget::Slip132Xpub, QrTarget::OutputDescriptor] {
+        app.qr_target = target;
+        assert!(!app.current_qr_payload().unwrap().is_secret());
+    }
+
     // Secret QR is hidden with warning until revealed.
     app.qr_target = QrTarget::Mnemonic;
     app.reveal_secrets = false;
@@ -84,4 +93,5 @@ fn qr_tab_blocks_secret_until_revealed_and_guards_small_terminal() {
     tiny.draw(|f| render_app(f, &app)).unwrap();
     let tiny_screen = buffer_text(&tiny);
     assert!(tiny_screen.contains("TOO SMALL"));
+    assert!(tiny_screen.contains("4-module quiet zone"));
 }

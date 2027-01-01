@@ -103,7 +103,11 @@ pub fn render_qr_tab(frame: &mut Frame, area: Rect, app: &App) {
         }
     };
 
-    let qz = app.qr_quiet_zone_modules;
+    let qz = if app.qr_quiet_zone_enabled {
+        crate::qr::DEFAULT_QUIET_ZONE
+    } else {
+        0
+    };
     let (min_w, min_h) = min_terminal_size(&qr, qz);
 
     if !fits_in_pane(&qr, qz, inner.width, inner.height) {
@@ -132,7 +136,7 @@ pub fn render_qr_tab(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     // Center the QR code with explicit quiet-zone padding and Colors::Inverted for dark terminals.
-    let quiet_zone = if qz > 0 {
+    let quiet_zone = if app.qr_quiet_zone_enabled {
         QuietZone::Enabled
     } else {
         QuietZone::Disabled

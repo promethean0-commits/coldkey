@@ -14,6 +14,23 @@ fn bip84_official_vectors() {
 
     let recv = derive_profile_batch(seed.expose(), CoinProfile::BitcoinSegwit, 0, 0, 0, 1).unwrap();
     assert_eq!(recv.entries.len(), 2);
+    assert_eq!(recv.master_fingerprint.as_deref(), Some("73c5da0a"));
+    // Official BIP84 SLIP-0132 account zpub/zprv vectors
+    assert_eq!(
+        recv.slip132_xpub.as_deref(),
+        Some(
+            "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs"
+        )
+    );
+    assert_eq!(
+        recv.slip132_xprv.as_ref().unwrap().expose(),
+        "zprvAdG4iTXWBoARxkkzNpNh8r6Qag3irQB8PzEMkAFeTRXxHpbF9z4QgEvBRmfvqWvGp42t42nvgGpNgYSJA9iefm1yYNZKEm7z6qUWCroSQnE"
+    );
+    let xpub84 = recv.account_xpub.as_deref().unwrap();
+    assert_eq!(
+        recv.output_descriptor.as_deref(),
+        Some(format!("wpkh([73c5da0a/84h/0h/0h]{xpub84}/0/*)").as_str())
+    );
 
     assert_eq!(recv.entries[0].path, "m/84'/0'/0'/0/0");
     assert_eq!(
@@ -58,6 +75,7 @@ fn bip86_official_taproot_vectors() {
 
     let recv =
         derive_profile_batch(seed.expose(), CoinProfile::BitcoinTaproot, 0, 0, 0, 1).unwrap();
+    assert_eq!(recv.master_fingerprint.as_deref(), Some("73c5da0a"));
     assert_eq!(
         recv.account_xpub.as_deref(),
         Some(
@@ -67,6 +85,12 @@ fn bip86_official_taproot_vectors() {
     assert_eq!(
         recv.account_xprv.as_ref().unwrap().expose(),
         "xprv9xgqHN7yz9MwCkxsBPN5qetuNdQSUttZNKw1dcYTV4mkaAFiBVGQziHs3NRSWMkCzvgjEe3n9xV8oYywvM8at9yRqyaZVz6TYYhX98VjsUk"
+    );
+    assert_eq!(
+        recv.output_descriptor.as_deref(),
+        Some(
+            "tr([73c5da0a/86h/0h/0h]xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ/0/*)"
+        )
     );
 
     assert_eq!(
@@ -93,6 +117,23 @@ fn bip49_and_bip44_btc_vectors() {
 
     let nested =
         derive_profile_batch(seed.expose(), CoinProfile::BitcoinNestedSegwit, 0, 0, 0, 0).unwrap();
+    assert_eq!(nested.master_fingerprint.as_deref(), Some("73c5da0a"));
+    assert!(nested.slip132_xpub.as_deref().unwrap().starts_with("ypub"));
+    assert!(
+        nested
+            .slip132_xprv
+            .as_ref()
+            .unwrap()
+            .expose()
+            .starts_with("yprv")
+    );
+    assert!(
+        nested
+            .output_descriptor
+            .as_deref()
+            .unwrap()
+            .starts_with("sh(wpkh([73c5da0a/49h/0h/0h]")
+    );
     assert_eq!(nested.entries[0].path, "m/49'/0'/0'/0/0");
     assert_eq!(
         nested.entries[0].address,
