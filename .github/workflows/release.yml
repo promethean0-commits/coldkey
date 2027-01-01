@@ -51,16 +51,6 @@ jobs:
             archive: zip
             rustflags: "-C target-feature=+crt-static"
             builder: cargo
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            rustflags: ""
-            builder: cargo
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            rustflags: ""
-            builder: cargo
 
     steps:
       - name: Checkout repository
@@ -158,10 +148,47 @@ jobs:
             *.tar.gz
             *.zip
 
+  build-macos:
+    name: Build macOS (x86_64 + aarch64)
+    # Use macos-15-intel to avoid capacity timeouts on macOS arm64 hosted runners;
+    # migrate to macos-26-intel before macOS 15 deprecation (Aug 2027).
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Build and package macOS targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${TAG}" != v* ]]; then
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          for TARGET in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo build --release --locked --target "${TARGET}"
+            NAME="coldkey-${TAG}-${TARGET}"
+            mkdir -p "dist/${NAME}"
+            cp "target/${TARGET}/release/coldkey" "dist/${NAME}/"
+            cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
+            tar -C dist -czf "${NAME}.tar.gz" "${NAME}"
+          done
+
+      - name: Upload macOS archive artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coldkey-macos
+          path: "*.tar.gz"
+
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release archives
