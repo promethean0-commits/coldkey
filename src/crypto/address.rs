@@ -39,6 +39,30 @@ pub fn base58check_encode(version: &[u8], payload: &[u8]) -> String {
     bs58::encode(buf.as_slice()).into_string()
 }
 
+/// Decodes a Base58Check string, verifying its 4-byte double-SHA256 checksum.
+pub fn base58check_decode(input: &str) -> Result<Vec<u8>> {
+    let decoded = Zeroizing::new(
+        bs58::decode(input.trim())
+            .into_vec()
+            .map_err(|e| WalletError::Encoding(format!("invalid Base58 string: {e}")))?,
+    );
+    if decoded.len() < 4 {
+        return Err(WalletError::Encoding(
+            "Base58Check payload is too short (missing checksum)".to_owned(),
+        ));
+    }
+    let split = decoded.len() - 4;
+    let payload = &decoded[..split];
+    let checksum = &decoded[split..];
+    let expected = double_sha256(payload);
+    if checksum != &expected[..4] {
+        return Err(WalletError::Encoding(
+            "invalid Base58Check checksum".to_owned(),
+        ));
+    }
+    Ok(payload.to_vec())
+}
+
 /// Computes a BIP340/BIP341 tagged hash: `SHA256(SHA256(tag) || SHA256(tag) || msg)`.
 pub fn tagged_hash(tag: &str, msg: &[u8]) -> [u8; 32] {
     let tag_hash = Sha256::digest(tag.as_bytes());

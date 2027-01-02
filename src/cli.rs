@@ -7,8 +7,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
+use crate::crypto::bip32::ExtendedPublicKey;
 use crate::crypto::coins::{
-    CoinProfile, DerivationBatch, derive_custom_path, derive_profile_batch, slip132_prefixes,
+    CoinProfile, DerivationBatch, derive_custom_path, derive_profile_batch, derive_watch_batch,
+    infer_profile_from_xpub, slip132_prefixes,
 };
 use crate::crypto::entropy::{UserEntropy, WordCount};
 use crate::crypto::mnemonic::ParsedMnemonic;
@@ -49,6 +51,9 @@ pub enum Commands {
 
     /// Derive multi-coin addresses and keys from a mnemonic
     Derive(DeriveArgs),
+
+    /// Derive watch-only public addresses from an xpub/ypub/zpub (no private keys required)
+    Watch(WatchArgs),
 
     /// Render a Unicode QR code in the terminal (ideal for headless/Android shells)
     Qr(QrArgs),
@@ -203,6 +208,63 @@ pub struct QrArgs {
     /// Disable the 4-module quiet-zone border
     #[arg(long)]
     pub no_quiet_zone: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// Read account extended public key (xpub/ypub/zpub) from stdin
+    #[arg(long, group = "xpub_source")]
+    pub xpub_stdin: bool,
+
+    /// Read account extended public key (xpub/ypub/zpub) from a local file
+    #[arg(long, group = "xpub_source")]
+    pub xpub_file: Option<PathBuf>,
+
+    /// Account extended public key (xpub/ypub/zpub)
+    #[arg(long, group = "xpub_source")]
+    pub xpub: Option<String>,
+
+    /// Coin profile preset (auto-inferred for zpub/ypub when omitted)
+    #[arg(long)]
+    pub coin: Option<String>,
+
+    /// Change branch index: 0 = receive, 1 = change
+    #[arg(long, default_value_t = 0)]
+    pub change: u32,
+
+    /// Starting address index for batch derivation
+    #[arg(long, default_value_t = 0)]
+    pub start: u32,
+
+    /// Ending address index (inclusive) for batch derivation
+    #[arg(long)]
+    pub end: Option<u32>,
+
+    /// Number of addresses to derive when --end is omitted
+    #[arg(long, default_value_t = 5)]
+    pub count: u32,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Debug, Serialize)]
+struct WatchEntryJson {
+    index: u32,
+    relative_path: String,
+    address: String,
+    public_key: String,
+}
+
+#[derive(Debug, Serialize)]
+struct WatchJson {
+    mode: &'static str,
+    watch_only: bool,
+    coin: String,
+    label: String,
+    xpub_fingerprint: String,
+    entries: Vec<WatchEntryJson>,
 }
 
 #[derive(Debug, Serialize)]
@@ -611,4 +673,83 @@ pub fn run_qr(args: QrArgs) -> Result<String> {
     out.push_str(&rendered);
     out.push('\n');
     Ok(out)
+}
+
+pub fn run_watch(args: WatchArgs) -> Result<String> {
+    let raw_xpub = if args.xpub_stdin {
+        read_stdin_trimmed()?.expose().to_owned()
+    } else if let Some(ref path) = args.xpub_file {
+        fs::read_to_string(path)?.trim().to_owned()
+    } else if let Some(ref x) = args.xpub {
+        x.trim().to_owned()
+    } else {
+        read_stdin_trimmed()?.expose().to_owned()
+    };
+
+    let account_xpub = ExtendedPublicKey::from_str(&raw_xpub)?;
+    let profile = match args.coin {
+        Some(ref c) => CoinProfile::from_str(c)?,
+        None => infer_profile_from_xpub(&account_xpub),
+    };
+
+    let end = match args.end {
+        Some(e) => e,
+        None => {
+            if args.count == 0 {
+                return Err(WalletError::InvalidBatchRange {
+                    start: args.start,
+                    end: args.start,
+                    reason: "--count must be at least 1".to_owned(),
+                });
+            }
+            args.start.saturating_add(args.count - 1)
+        }
+    };
+
+    let batch = derive_watch_batch(&account_xpub, profile, args.change, args.start, end)?;
+
+    match args.format {
+        OutputFormat::Json => {
+            let json = WatchJson {
+                mode: "OFFLINE / NO-NET",
+                watch_only: true,
+                coin: batch.profile.id().to_owned(),
+                label: batch.profile.label().to_owned(),
+                xpub_fingerprint: batch.xpub_fingerprint,
+                entries: batch
+                    .entries
+                    .into_iter()
+                    .map(|e| WatchEntryJson {
+                        index: e.index,
+                        relative_path: e.relative_path,
+                        address: e.address,
+                        public_key: e.public_key,
+                    })
+                    .collect(),
+            };
+            Ok(serde_json::to_string_pretty(&json)?)
+        }
+        OutputFormat::Table => {
+            let mut out = String::new();
+            out.push_str(&format!(
+                "[OFFLINE / NO-NET] WATCH-ONLY — {}\n",
+                batch.profile.label()
+            ));
+            out.push_str(&format!("Account xpub fp: {}\n", batch.xpub_fingerprint));
+            out.push_str("Private keys:    NONE (public key derivation only)\n\n");
+            out.push_str(&format!(
+                "{:<6} {:<12} {:<46}\n",
+                "INDEX", "REL PATH", "ADDRESS"
+            ));
+            out.push_str(&"-".repeat(66));
+            out.push('\n');
+            for e in &batch.entries {
+                out.push_str(&format!(
+                    "{:<6} {:<12} {}\n",
+                    e.index, e.relative_path, e.address
+                ));
+            }
+            Ok(out)
+        }
+    }
 }

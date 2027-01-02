@@ -1,11 +1,13 @@
+use std::str::FromStr;
+
 use hmac::{Hmac, KeyInit, Mac};
-use k256::elliptic_curve::PrimeField;
 use k256::elliptic_curve::sec1::ToSec1Point;
-use k256::{AffinePoint, ProjectivePoint, Scalar, SecretKey};
+use k256::elliptic_curve::{Group, PrimeField};
+use k256::{AffinePoint, ProjectivePoint, PublicKey, Scalar, SecretKey};
 use sha2::Sha512;
 use zeroize::Zeroizing;
 
-use crate::crypto::address::{base58check_encode, hash160};
+use crate::crypto::address::{base58check_decode, base58check_encode, hash160};
 use crate::crypto::path::{ChildNumber, DerivationPath};
 use crate::crypto::secret::{SecretBytes, SecretString};
 use crate::error::{Result, WalletError};
@@ -233,6 +235,242 @@ impl ExtendedPrivateKey {
         payload.extend_from_slice(self.private_key.as_slice());
         SecretString::new(base58check_encode(&version, payload.as_slice()))
     }
+
+    /// Neuters this extended private key into its corresponding public key (`ExtendedPublicKey`).
+    pub fn neuter(&self) -> Result<ExtendedPublicKey> {
+        Ok(ExtendedPublicKey {
+            version: XPUB_VERSION,
+            depth: self.depth,
+            parent_fingerprint: self.parent_fingerprint,
+            child_number: self.child_number,
+            chain_code: *self.chain_code.expose(),
+            public_key: self.public_key_compressed()?,
+        })
+    }
+}
+
+/// Extended public key for secp256k1 BIP32 watch-only (`CKDpub`) non-hardened derivation.
+///
+/// Holds **no** private key material. Supports mainnet `xpub`, `ypub`, and `zpub` prefixes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtendedPublicKey {
+    version: [u8; 4],
+    depth: u8,
+    parent_fingerprint: [u8; 4],
+    child_number: u32,
+    chain_code: [u8; 32],
+    public_key: [u8; 33],
+}
+
+impl std::fmt::Debug for ExtendedPublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtendedPublicKey")
+            .field("version", &hex::encode(self.version))
+            .field("depth", &self.depth)
+            .field("parent_fingerprint", &hex::encode(self.parent_fingerprint))
+            .field("child_number", &self.child_number)
+            .field("public_key", &hex::encode(self.public_key))
+            .finish()
+    }
+}
+
+impl ExtendedPublicKey {
+    pub fn version(&self) -> [u8; 4] {
+        self.version
+    }
+
+    pub fn depth(&self) -> u8 {
+        self.depth
+    }
+
+    pub fn parent_fingerprint(&self) -> [u8; 4] {
+        self.parent_fingerprint
+    }
+
+    pub fn child_number(&self) -> u32 {
+        self.child_number
+    }
+
+    pub fn public_key_compressed(&self) -> [u8; 33] {
+        self.public_key
+    }
+
+    pub fn public_point(&self) -> Result<AffinePoint> {
+        let pk = PublicKey::from_sec1_bytes(&self.public_key).map_err(|e| {
+            WalletError::Derivation(format!("invalid compressed secp256k1 public key: {e}"))
+        })?;
+        Ok(*pk.as_affine())
+    }
+
+    pub fn public_key_uncompressed(&self) -> Result<[u8; 65]> {
+        let point = self.public_point()?;
+        let encoded = point.to_sec1_point(false);
+        let bytes = encoded.as_bytes();
+        let mut out = [0u8; 65];
+        out.copy_from_slice(bytes);
+        Ok(out)
+    }
+
+    pub fn fingerprint(&self) -> [u8; 4] {
+        let h = hash160(&self.public_key);
+        let mut fp = [0u8; 4];
+        fp.copy_from_slice(&h[..4]);
+        fp
+    }
+
+    pub fn fingerprint_hex(&self) -> String {
+        hex::encode(self.fingerprint())
+    }
+
+    /// Derives a non-hardened direct child extended public key per BIP32 `CKDpub`.
+    pub fn derive_child(&self, child: ChildNumber) -> Result<Self> {
+        if child.is_hardened() {
+            return Err(WalletError::Derivation(format!(
+                "cannot derive hardened child '{child}' from an extended public key"
+            )));
+        }
+
+        let mut data = Vec::with_capacity(37);
+        data.extend_from_slice(&self.public_key);
+        data.extend_from_slice(&child.to_u32().to_be_bytes());
+
+        let mut mac = HmacSha512::new_from_slice(&self.chain_code)
+            .map_err(|e| WalletError::Derivation(format!("HMAC init failed: {e}")))?;
+        mac.update(&data);
+        let result = mac.finalize().into_bytes();
+
+        let mut il_bytes = [0u8; 32];
+        let mut ir_bytes = [0u8; 32];
+        il_bytes.copy_from_slice(&result[..32]);
+        ir_bytes.copy_from_slice(&result[32..]);
+
+        let il_scalar: Option<Scalar> = Scalar::from_repr(il_bytes.into()).into();
+        let il_scalar = il_scalar.ok_or_else(|| {
+            WalletError::Derivation("invalid BIP32 child tweak (>= curve order)".to_owned())
+        })?;
+        if bool::from(il_scalar.is_zero()) {
+            return Err(WalletError::Derivation(
+                "invalid BIP32 child tweak (zero)".to_owned(),
+            ));
+        }
+
+        let parent_point = ProjectivePoint::from(self.public_point()?);
+        let child_point = parent_point + (ProjectivePoint::GENERATOR * il_scalar);
+        if bool::from(child_point.is_identity()) {
+            return Err(WalletError::Derivation(
+                "invalid BIP32 child public key (point at infinity)".to_owned(),
+            ));
+        }
+
+        let encoded = child_point.to_affine().to_sec1_point(true);
+        let mut child_pub = [0u8; 33];
+        child_pub.copy_from_slice(encoded.as_bytes());
+
+        let next_depth = self
+            .depth
+            .checked_add(1)
+            .ok_or_else(|| WalletError::Derivation("BIP32 depth overflow (> 255)".to_owned()))?;
+
+        Ok(Self {
+            version: self.version,
+            depth: next_depth,
+            parent_fingerprint: self.fingerprint(),
+            child_number: child.to_u32(),
+            chain_code: ir_bytes,
+            public_key: child_pub,
+        })
+    }
+
+    /// Derives along a relative non-hardened path from this extended public key.
+    pub fn derive_path(&self, path: &DerivationPath) -> Result<Self> {
+        let mut current = self.clone();
+        for seg in path.segments() {
+            current = current.derive_child(*seg)?;
+        }
+        Ok(current)
+    }
+
+    pub fn to_xpub(&self) -> String {
+        self.to_xpub_with_version(XPUB_VERSION)
+    }
+
+    pub fn to_xpub_with_version(&self, version: [u8; 4]) -> String {
+        let mut payload = Vec::with_capacity(74);
+        payload.push(self.depth);
+        payload.extend_from_slice(&self.parent_fingerprint);
+        payload.extend_from_slice(&self.child_number.to_be_bytes());
+        payload.extend_from_slice(&self.chain_code);
+        payload.extend_from_slice(&self.public_key);
+        base58check_encode(&version, &payload)
+    }
+}
+
+impl FromStr for ExtendedPublicKey {
+    type Err = WalletError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let raw = base58check_decode(s)?;
+        if raw.len() != 78 {
+            return Err(WalletError::Derivation(format!(
+                "invalid extended public key length {} (expected 78 bytes)",
+                raw.len()
+            )));
+        }
+
+        let mut version = [0u8; 4];
+        version.copy_from_slice(&raw[0..4]);
+        if version != XPUB_VERSION && version != YPUB_VERSION && version != ZPUB_VERSION {
+            return Err(WalletError::Derivation(format!(
+                "unsupported extended public key version 0x{} (expected xpub, ypub, or zpub)",
+                hex::encode(version)
+            )));
+        }
+
+        let depth = raw[4];
+        let mut parent_fingerprint = [0u8; 4];
+        parent_fingerprint.copy_from_slice(&raw[5..9]);
+        let mut child_bytes = [0u8; 4];
+        child_bytes.copy_from_slice(&raw[9..13]);
+        let child_number = u32::from_be_bytes(child_bytes);
+
+        if depth == 0 && parent_fingerprint != [0u8; 4] {
+            return Err(WalletError::Derivation(
+                "invalid extended public key: zero depth with non-zero parent fingerprint"
+                    .to_owned(),
+            ));
+        }
+        if depth == 0 && child_number != 0 {
+            return Err(WalletError::Derivation(
+                "invalid extended public key: zero depth with non-zero child number".to_owned(),
+            ));
+        }
+
+        let mut chain_code = [0u8; 32];
+        chain_code.copy_from_slice(&raw[13..45]);
+        let mut public_key = [0u8; 33];
+        public_key.copy_from_slice(&raw[45..78]);
+
+        if public_key[0] != 0x02 && public_key[0] != 0x03 {
+            return Err(WalletError::Derivation(format!(
+                "invalid public key prefix 0x{:02x} (expected 0x02 or 0x03)",
+                public_key[0]
+            )));
+        }
+
+        // Validate point lies on secp256k1.
+        let _ = PublicKey::from_sec1_bytes(&public_key).map_err(|e| {
+            WalletError::Derivation(format!("invalid secp256k1 public key point: {e}"))
+        })?;
+
+        Ok(Self {
+            version,
+            depth,
+            parent_fingerprint,
+            child_number,
+            chain_code,
+            public_key,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -352,5 +590,66 @@ mod tests {
         assert!(ExtendedPrivateKey::from_seed(&[0u8; 65]).is_err());
         assert!(ExtendedPrivateKey::from_seed(&[0x42u8; 16]).is_ok());
         assert!(ExtendedPrivateKey::from_seed(&[0x42u8; 64]).is_ok());
+    }
+
+    #[test]
+    fn ckdpub_matches_neutered_ckdpriv_and_rejects_hardened() {
+        let seed = hex::decode("000102030405060708090a0b0c0d0e0f").unwrap();
+        let master = ExtendedPrivateKey::from_seed(&seed).unwrap();
+        let parent_prv = master
+            .derive_path(&DerivationPath::from_str("m/0'").unwrap())
+            .unwrap();
+        let parent_pub = ExtendedPublicKey::from_str(&parent_prv.to_xpub().unwrap()).unwrap();
+
+        let child_prv = parent_prv
+            .derive_child(ChildNumber::normal(1).unwrap())
+            .unwrap();
+        let child_pub = parent_pub
+            .derive_child(ChildNumber::normal(1).unwrap())
+            .unwrap();
+        assert_eq!(child_pub.to_xpub(), child_prv.to_xpub().unwrap());
+        assert_eq!(
+            child_pub.public_key_compressed(),
+            child_prv.public_key_compressed().unwrap()
+        );
+        assert_eq!(child_pub, child_prv.neuter().unwrap());
+
+        // Hardened derivation from xpub MUST fail.
+        assert!(
+            parent_pub
+                .derive_child(ChildNumber::hardened(0).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bip32_vector_5_invalid_xpubs() {
+        // Official BIP32 test vector 5 invalid extended public keys.
+        let invalid = [
+            // pubkey version / prvkey mismatch
+            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6LBpB85b3D2yc8sfvZU521AAwdZafEz7mnzBBsz4wKY5fTtTQBm",
+            // invalid pubkey prefix 04
+            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6Txnt3siSujt9RCVYsx4qHZGc62TG4McvMGcAUjeuwZdduYEvFn",
+            // invalid pubkey prefix 01
+            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6N8ZMMXctdiCjxTNq964yKkwrkBJJwpzZS4HS2fxvyYUA4q2Xe4",
+            // zero depth with non-zero parent fingerprint
+            "xpub661no6RGEX3uJkY4bNnPcw4URcQTrSibUZ4NqJEw5eBkv7ovTwgiT91XX27VbEXGENhYRCf7hyEbWrR3FewATdCEebj6znwMfQkhRYHRLpJ",
+            // zero depth with non-zero index
+            "xpub661MyMwAuDcm6CRQ5N4qiHKrJ39Xe1R1NyfouMKTTWcguwVcfrZJaNvhpebzGerh7gucBvzEQWRugZDuDXjNDRmXzSZe4c7mnTK97pTvGS8",
+            // unknown extended key version
+            "DMwo58pR1QLEFihHiXPVykYB6fJmsTeHvyTp7hRThAtCX8CvYzgPcn8XnmdfHGMQzT7ayAmfo4z3gY5KfbrZWZ6St24UVf2Qgo6oujFktLHdHY4",
+            // invalid pubkey point (not on curve)
+            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6Q5JXayek4PRsn35jii4veMimro1xefsM58PgBMrvdYre8QyULY",
+            // invalid checksum
+            "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHL",
+            // valid xprv must not parse as xpub
+            "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi",
+        ];
+        for bad in invalid {
+            assert!(
+                ExtendedPublicKey::from_str(bad).is_err(),
+                "expected ExtendedPublicKey::from_str to reject invalid vector: {bad}"
+            );
+        }
     }
 }

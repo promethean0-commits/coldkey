@@ -251,3 +251,70 @@ fn qr_subcommand_public_and_secret_gate() {
     let sec_text = String::from_utf8(sec_ok_out.stdout).unwrap();
     assert!(sec_text.contains("SECURITY WARNING"));
 }
+
+#[test]
+fn watch_subcommand_matches_derive_and_infers_profile() {
+    // Official BIP84 account zpub for ABANDON_12 (m/84'/0'/0').
+    let zpub = "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs";
+    let mut child = bin()
+        .args(["watch", "--xpub-stdin", "--count", "2", "--format", "json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(zpub.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["mode"], "OFFLINE / NO-NET");
+    assert_eq!(json["watch_only"], true);
+    assert_eq!(json["coin"], "btc-segwit");
+    assert_eq!(
+        json["entries"][0]["address"],
+        "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+    );
+    assert_eq!(
+        json["entries"][1]["address"],
+        "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g"
+    );
+
+    // Taproot account xpub produces official BIP86 address.
+    let tr_xpub = "xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ";
+    let tr_out = bin()
+        .args([
+            "watch",
+            "--xpub",
+            tr_xpub,
+            "--coin",
+            "btc-taproot",
+            "--count",
+            "1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tr_out.status.success());
+    let tr_json: serde_json::Value = serde_json::from_slice(&tr_out.stdout).unwrap();
+    assert_eq!(
+        tr_json["entries"][0]["address"],
+        "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"
+    );
+
+    // Solana watch-only must fail cleanly.
+    let sol_out = bin()
+        .args(["watch", "--xpub", tr_xpub, "--coin", "sol"])
+        .output()
+        .unwrap();
+    assert!(!sol_out.status.success());
+    assert!(
+        String::from_utf8(sol_out.stderr)
+            .unwrap()
+            .contains("secp256k1")
+    );
+}

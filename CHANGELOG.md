@@ -2,6 +2,16 @@
 
 All notable changes to `coldkey` will be documented in this file.
 
+## [0.3.0] - 2027-01-02
+
+### Added
+- **Watch-only public key derivation (`ExtendedPublicKey` / BIP32 `CKDpub`):**
+  - Strict Base58Check decoding (`base58check_decode`) and extended public key parsing (`xpub`, `ypub`, `zpub`).
+  - Full validation against official BIP32 Test Vector 5 (invalid checksum, version/prefix mismatch, zero depth with non-zero fingerprint/index, invalid secp256k1 point, and rejecting `xprv` in watch-only mode).
+  - `ExtendedPrivateKey::neuter()` and `CKDpub` non-hardened derivation (explicitly rejecting hardened child segments).
+- **New `coldkey watch` CLI subcommand:** Derive public receiving/change addresses directly from an account `xpub`/`ypub`/`zpub` with **zero** mnemonic or private keys in memory (`--xpub-stdin`, `--xpub-file`, `--xpub`, auto-inferred coin profile for `zpub`/`ypub`, `--change`, `--start`, `--end`, `--count`, `--format table|json`).
+- **Tests:** Added official BIP32 Test Vector 5 validation tests, `CKDpub == N(CKDpriv)` equivalence check, and `coldkey watch` CLI integration tests (BIP84 `zpub`, Taproot `xpub`, and Solana rejection).
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

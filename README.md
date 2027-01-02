@@ -91,6 +91,10 @@ printf '%s' "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu" | coldkey qr --data-std
 
 # Secret QR codes are blocked unless --reveal-secrets is passed
 printf '%s' "<secret>" | coldkey qr --data-stdin --secret --reveal-secrets
+
+# Watch-only address derivation from an account zpub/ypub/xpub (no private keys required)
+printf '%s' "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs" \
+  | coldkey watch --xpub-stdin --count 5
 ```
 
 Bitcoin `derive` output also includes the 4-byte `master_fingerprint`, SLIP-0132 extended keys (`zpub`/`zprv` for BIP84, `ypub`/`yprv` for BIP49 — private keys redacted by default), and a public watch-only `output_descriptor` (`wpkh(...)`, `tr(...)`, `sh(wpkh(...))`, `pkh(...)`).

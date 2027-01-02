@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use coldkey::cli::{Cli, Commands, run_derive, run_generate, run_qr, run_validate};
+use coldkey::cli::{Cli, Commands, run_derive, run_generate, run_qr, run_validate, run_watch};
 use coldkey::ui::run_tui;
 
 fn main() -> ExitCode {
@@ -48,6 +48,19 @@ fn main() -> ExitCode {
             }
         }
         Commands::Derive(args) => match run_derive(args) {
+            Ok(out) => {
+                print!("{out}");
+                if !out.ends_with('\n') {
+                    println!();
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Watch(args) => match run_watch(args) {
             Ok(out) => {
                 print!("{out}");
                 if !out.ends_with('\n') {

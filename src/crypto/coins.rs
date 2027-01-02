@@ -9,7 +9,7 @@ use crate::crypto::address::{
     eth_eip55_from_uncompressed, ltc_p2pkh, ltc_p2wpkh, sol_address,
 };
 use crate::crypto::bip32::{
-    ExtendedPrivateKey, YPRV_VERSION, YPUB_VERSION, ZPRV_VERSION, ZPUB_VERSION,
+    ExtendedPrivateKey, ExtendedPublicKey, YPRV_VERSION, YPUB_VERSION, ZPRV_VERSION, ZPUB_VERSION,
 };
 use crate::crypto::path::{ChildNumber, DerivationPath, validate_batch_range};
 use crate::crypto::secret::SecretString;
@@ -465,4 +465,82 @@ pub fn derive_custom_path(
             })
         }
     }
+}
+
+/// A single address/public-key record derived solely from an extended public key (`xpub`/`ypub`/`zpub`).
+#[derive(Debug, Clone)]
+pub struct WatchEntry {
+    pub index: u32,
+    pub relative_path: String,
+    pub address: String,
+    pub public_key: String,
+}
+
+/// Results of watch-only derivation (zero private keys or mnemonic touched).
+#[derive(Debug, Clone)]
+pub struct WatchBatch {
+    pub profile: CoinProfile,
+    pub xpub_fingerprint: String,
+    pub entries: Vec<WatchEntry>,
+}
+
+/// Infers a default `CoinProfile` from a SLIP-0132 extended public key version prefix when omitted.
+pub fn infer_profile_from_xpub(xpub: &ExtendedPublicKey) -> CoinProfile {
+    let ver = xpub.version();
+    if ver == ZPUB_VERSION {
+        CoinProfile::BitcoinSegwit
+    } else if ver == YPUB_VERSION {
+        CoinProfile::BitcoinNestedSegwit
+    } else {
+        CoinProfile::BitcoinSegwit
+    }
+}
+
+/// Derives non-hardened child addresses from an account-level `ExtendedPublicKey` along `change/i`.
+///
+/// Ed25519 (Solana) is rejected because SLIP-0010 Ed25519 requires hardened-only derivation.
+pub fn derive_watch_batch(
+    account_xpub: &ExtendedPublicKey,
+    profile: CoinProfile,
+    change: u32,
+    start: u32,
+    end: u32,
+) -> Result<WatchBatch> {
+    if profile.curve() != Curve::Secp256k1 {
+        return Err(WalletError::Derivation(
+            "watch-only xpub derivation is only supported for secp256k1 coins (Solana Ed25519 requires hardened derivation)"
+                .to_owned(),
+        ));
+    }
+    validate_batch_range(start, end)?;
+
+    let change_key = account_xpub.derive_child(ChildNumber::normal(change)?)?;
+    let mut entries = Vec::with_capacity((end - start + 1) as usize);
+
+    for i in start..=end {
+        let child = change_key.derive_child(ChildNumber::normal(i)?)?;
+        let pub_compressed = child.public_key_compressed();
+        let address = match profile {
+            CoinProfile::BitcoinSegwit => btc_p2wpkh(&pub_compressed)?,
+            CoinProfile::BitcoinTaproot => btc_p2tr(&child.public_point()?)?,
+            CoinProfile::BitcoinNestedSegwit => btc_p2sh_p2wpkh(&pub_compressed),
+            CoinProfile::BitcoinLegacy => btc_p2pkh(&pub_compressed),
+            CoinProfile::Ethereum => eth_eip55_from_uncompressed(&child.public_key_uncompressed()?),
+            CoinProfile::LitecoinSegwit => ltc_p2wpkh(&pub_compressed)?,
+            CoinProfile::LitecoinLegacy => ltc_p2pkh(&pub_compressed),
+            CoinProfile::Solana => unreachable!("guarded above"),
+        };
+        entries.push(WatchEntry {
+            index: i,
+            relative_path: format!("m/{change}/{i}"),
+            address,
+            public_key: hex::encode(pub_compressed),
+        });
+    }
+
+    Ok(WatchBatch {
+        profile,
+        xpub_fingerprint: account_xpub.fingerprint_hex(),
+        entries,
+    })
 }
